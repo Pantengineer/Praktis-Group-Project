@@ -1,13 +1,41 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
+import toast from 'react-hot-toast';
 import api from '../../utils/api';
 import { getCleanFilename } from '../../utils/fileHelpers';
+import { mapApiError, getFileTypeLabel, getSubmissionFiles, formatBytes } from '../../utils/errorHelpers';
+import { openProtectedFile } from '../../utils/fileViewer';
 import { motion } from 'framer-motion';
 import ClassHeaderBanner from '../../components/ClassHeaderBanner';
+import '../../assets/css/rich-text.css';
+
+const getStatusBadge = (sub) => {
+  if (sub.nilai !== null && sub.nilai !== undefined) {
+    return { label: 'Dinilai', className: 'bg-info bg-opacity-25 text-info border-info' };
+  }
+  if (sub.status === 'terlambat') {
+    return { label: 'Terlambat', className: 'bg-warning bg-opacity-25 text-warning border-warning' };
+  }
+  return { label: 'Terkumpul', className: 'bg-success bg-opacity-25 text-success border-success' };
+};
+
+const getDisplayName = (file) => file.original_name || getCleanFilename(file.filename) || 'Berkas';
+
+const getLinkLabel = (link) => {
+  if (link.label) return link.label;
+  try {
+    const host = new URL(link.url).hostname.replace(/^www\./, '');
+    if (host.includes('github')) return 'GitHub';
+    if (host.includes('drive.google')) return 'Google Drive';
+    if (host.includes('figma')) return 'Figma';
+    return host;
+  } catch {
+    return 'Tautan';
+  }
+};
 
 const PenilaianAsdos = () => {
   const { id_praktikum, id_tugas } = useParams();
-  const navigate = useNavigate();
 
   // State
   const [taskTitle, setTaskTitle] = useState('');
@@ -26,10 +54,11 @@ const PenilaianAsdos = () => {
     if (!window.confirm("Apakah Anda yakin ingin menghapus berkas pengumpulan tugas mahasiswa ini dari sistem?")) return;
     try {
       await api.delete(`/api/submission/${submissionId}`);
-      alert("Berkas pengumpulan berhasil dihapus.");
-      window.location.reload();
+      toast.success("Pengumpulan mahasiswa berhasil dihapus.");
+      setSubmissions(prev => prev.filter(sub => sub._id !== submissionId));
     } catch (err) {
-      alert(err.response?.data?.message || "Gagal menghapus berkas pengumpulan.");
+      const { title, message } = mapApiError(err, "Gagal menghapus berkas pengumpulan.");
+      toast.error(`${title}: ${message}`);
     }
   };
 
@@ -87,7 +116,7 @@ const PenilaianAsdos = () => {
 
     // Simple validation
     if (gradeValue === '' || gradeValue === undefined || gradeValue < 0 || gradeValue > 100) {
-      alert("Nilai harus berada di rentang 0 - 100");
+      toast.error("Nilai harus berada di rentang 0 - 100");
       return;
     }
 
@@ -99,7 +128,7 @@ const PenilaianAsdos = () => {
       });
 
       setSubmissions(prev => prev.map(sub =>
-        sub._id === submissionId ? { ...sub, nilai: Number(gradeValue) } : sub
+        sub._id === submissionId ? { ...sub, nilai: Number(gradeValue), status: 'dinilai' } : sub
       ));
 
       setSaveStatus(prev => ({ ...prev, [submissionId]: 'saved' }));
@@ -112,7 +141,8 @@ const PenilaianAsdos = () => {
     } catch (err) {
       console.error("Error grading:", err);
       setSaveStatus(prev => ({ ...prev, [submissionId]: null }));
-      alert("Gagal menyimpan nilai.");
+      const { title, message } = mapApiError(err, "Gagal menyimpan nilai.");
+      toast.error(`${title}: ${message}`);
     }
   };
 
@@ -154,23 +184,19 @@ const PenilaianAsdos = () => {
       }));
 
     } catch (err) {
-      console.error("Error comment:", err);
-      alert("Gagal mengirim komentar.");
+      const { title, message } = mapApiError(err, "Gagal mengirim komentar.");
+      toast.error(`${title}: ${message}`);
     }
   };
 
-  // Helper: Open file in a new tab with JWT Auth headers
-  const handleViewFile = async (endpoint) => {
-    try {
-      const res = await api.get(endpoint, { responseType: 'blob' });
-      const contentType = res.headers['content-type'] || 'application/pdf';
-      const blob = new Blob([res.data], { type: contentType });
-      const fileURL = window.URL.createObjectURL(blob);
-      window.open(fileURL, '_blank');
-    } catch (err) {
-      console.error("View file error:", err);
-      alert("Gagal membuka berkas. Silakan coba lagi.");
-    }
+  // Helper: buka berkas pengumpulan (dengan auth cookie/JWT) per index file
+  const handleViewFile = async (sub, file, idx) => {
+    // Pengumpulan lama (field `file` tunggal) tetap memakai endpoint lama
+    const endpoint = Array.isArray(sub.files) && sub.files.length > 0
+      ? `/api/submission/${sub._id}/files/${idx}/download?view=true`
+      : `/api/submission/${sub._id}/download?view=true`;
+    const result = await openProtectedFile(endpoint, getDisplayName(file));
+    if (!result.ok) toast.error(`${result.title}: ${result.message}`);
   };
 
   // Helper: Format Date
@@ -201,8 +227,6 @@ const PenilaianAsdos = () => {
     hidden: { opacity: 0, y: 15 },
     visible: { opacity: 1, y: 0 }
   };
-
-  const baseURL = api.defaults.baseURL || 'http://localhost:5000';
 
   if (loading) {
     return (
@@ -292,16 +316,17 @@ const PenilaianAsdos = () => {
             <thead>
               <tr className="border-bottom border-light border-opacity-10 text-uppercase tracking-wider small text-light opacity-75">
                 <th className="px-4 py-3 bg-transparent">Mahasiswa</th>
-                <th className="py-3 bg-transparent">Waktu Pengumpulan</th>
-                <th className="py-3 bg-transparent">Berkas Tugas</th>
-                <th className="py-3 bg-transparent" style={{ width: '160px' }}>Nilai (0-100)</th>
+                <th className="py-3 bg-transparent">NIM</th>
+                <th className="py-3 bg-transparent" style={{ minWidth: '260px' }}>Berkas Tugas</th>
+                <th className="py-3 bg-transparent">Status</th>
+                <th className="py-3 bg-transparent" style={{ width: '140px' }}>Nilai (0-100)</th>
                 <th className="py-3 px-4 bg-transparent text-end" style={{ width: '160px' }}>Aksi</th>
               </tr>
             </thead>
             <tbody>
               {submissions.length === 0 ? (
                 <tr>
-                  <td colSpan="5" className="text-center py-5 text-light opacity-50 bg-transparent">
+                  <td colSpan="6" className="text-center py-5 text-light opacity-50 bg-transparent">
                     <i className="bi bi-inbox fs-1 d-block mb-3 opacity-50"></i>
                     Belum ada mahasiswa yang mengumpulkan tugas ini.
                   </td>
@@ -310,48 +335,77 @@ const PenilaianAsdos = () => {
                 submissions.map((sub) => {
                   const isGraded = sub.nilai !== null && sub.nilai !== undefined;
                   const currentStatus = saveStatus[sub._id];
+                  const files = getSubmissionFiles(sub);
+                  const links = Array.isArray(sub.external_links) ? sub.external_links : [];
+                  const statusBadge = getStatusBadge(sub);
 
                   return (
                     <motion.tr variants={itemVariants} key={sub._id} className="border-bottom border-light border-opacity-10">
                       {/* Mahasiswa info */}
                       <td className="px-4 bg-transparent">
                         <div className="fw-bold text-white">{sub.student_name || 'Nama Tidak Dikenal'}</div>
-                        <small className="text-light opacity-50">{sub.student_nim || '-'}</small>
-                      </td>
-
-                      {/* Submitted time */}
-                      <td className="bg-transparent">
-                        <small className="text-light opacity-75">
-                          <i className="bi bi-clock me-2 opacity-50"></i>{formatDate(sub.submitted_at)}
+                        <small className="text-light opacity-50">
+                          <i className="bi bi-clock me-1"></i>{formatDate(sub.submitted_at)}
                         </small>
                       </td>
 
-                      {/* File Link & Delete */}
+                      {/* NIM */}
+                      <td className="bg-transparent text-light opacity-75">{sub.student_nim || '-'}</td>
+
+                      {/* Files & external links */}
                       <td className="bg-transparent">
-                        {sub.file ? (
-                          <div className="d-flex align-items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleViewFile(`/api/submission/${sub._id}/download?view=true`)}
-                              className="badge bg-light bg-opacity-25 text-white border border-light border-opacity-25 px-3 py-2 rounded-pill text-decoration-none hover-opacity-100 d-inline-flex align-items-center"
-                              style={{ background: 'none', border: 'none', cursor: 'pointer' }}
-                            >
-                              <i className="bi bi-file-earmark-text me-2"></i>
-                              {getCleanFilename(sub.file.filename) || 'Buka Berkas'}
-                            </button>
+                        {files.length === 0 && links.length === 0 ? (
+                          <span className="badge bg-secondary bg-opacity-25 text-light opacity-50 rounded-pill">Tanpa Berkas</span>
+                        ) : (
+                          <div className="d-flex flex-wrap align-items-center gap-2">
+                            {files.map((file, idx) => {
+                              const name = getDisplayName(file);
+                              return (
+                                <button
+                                  key={file.filename || idx}
+                                  type="button"
+                                  className="file-chip"
+                                  onClick={() => handleViewFile(sub, file, idx)}
+                                  title={`${name}${file.size ? ` (${formatBytes(file.size)})` : ''}`}
+                                  aria-label={`Buka berkas ${name}`}
+                                >
+                                  <span className="file-type-tag">{getFileTypeLabel(name)}</span>
+                                  <span className="file-chip-name">{name}</span>
+                                </button>
+                              );
+                            })}
+                            {links.map((link, idx) => (
+                              <a
+                                key={`${link.url}-${idx}`}
+                                href={link.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="file-chip is-link"
+                                title={link.url}
+                              >
+                                <i className="bi bi-link-45deg" aria-hidden="true"></i>
+                                <span className="file-chip-name">{getLinkLabel(link)}</span>
+                              </a>
+                            ))}
                             <button
                               type="button"
                               className="btn btn-outline-danger btn-sm rounded-circle p-1 d-inline-flex align-items-center justify-content-center"
                               style={{ width: '28px', height: '28px' }}
-                              title="Hapus Berkas Pengumpulan"
+                              title="Hapus Pengumpulan Mahasiswa"
+                              aria-label={`Hapus pengumpulan ${sub.student_name || 'mahasiswa'}`}
                               onClick={() => handleDeleteSubmissionFile(sub._id)}
                             >
                               <i className="bi bi-trash3" style={{ fontSize: '0.75rem' }}></i>
                             </button>
                           </div>
-                        ) : (
-                          <span className="badge bg-secondary bg-opacity-25 text-light opacity-50 rounded-pill">Tanpa Berkas</span>
                         )}
+                      </td>
+
+                      {/* Status */}
+                      <td className="bg-transparent">
+                        <span className={`badge border rounded-pill px-3 py-2 ${statusBadge.className}`}>
+                          {statusBadge.label}
+                        </span>
                       </td>
 
                       {/* Grade Input */}
