@@ -1,155 +1,187 @@
 // server/controllers/submissionController.js
-import submissionService from "../services/submissionService.js";
+import fs from 'node:fs';
+import submissionService from '../services/submissionService.js';
+import { buildContentDisposition, cleanupUploadedFiles, collectUploadedFiles } from '../utils/uploadConfig.js';
+
+const getRoles = (req) => req.user?.roles || [];
+
+const getMyQuota = async (req, res, next) => {
+  try {
+    const quota = await submissionService.getMyQuota(req.user.id);
+    return res.json(quota);
+  } catch (error) {
+    return next(error);
+  }
+};
 
 const submitWork = async (req, res, next) => {
+  const uploadedFiles = collectUploadedFiles(req);
   try {
-    const { tugas_id } = req.body;
-    const studentId = req.user.id;
-    const file = req.file;
+    const { tugas_id, external_links, keep_files } = req.body || {};
 
-    if (!file) return res.status(400).json({ message: 'No file uploaded' });
-    if (!tugas_id) return res.status(400).json({ message: 'Task ID is required' });
+    if (!tugas_id) {
+      await cleanupUploadedFiles(uploadedFiles);
+      return res.status(400).json({ success: false, message: 'ID tugas wajib disertakan.' });
+    }
 
-    const result = await submissionService.submitWork({ tugas_id, studentId, file });
+    const result = await submissionService.submitWork({
+      tugas_id,
+      studentId: req.user.id,
+      uploadedFiles,
+      externalLinksRaw: external_links,
+      keepFilesRaw: keep_files,
+    });
 
-    res.status(200).json(result);
+    return res.status(200).json(result);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const gradeWork = async (req, res, next) => {
   try {
     const { submissionId } = req.params;
-    const { nilai, feedback } = req.body;
-    const asdosId = req.user.id;
+    const { nilai, feedback } = req.body || {};
 
-    const isAdmin = req.user.roles.includes('admin');
-
-    const result = await submissionService.gradeWork({ submissionId, nilai, feedback, asdosId, isAdmin });
-
-    res.json(result);
+    const result = await submissionService.gradeWork({
+      submissionId,
+      nilai,
+      feedback,
+      asdosId: req.user.id,
+      isAdmin: getRoles(req).includes('admin'),
+    });
+    return res.json(result);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const downloadFile = async (req, res, next) => {
   try {
-    const { submissionId } = req.params;
-    const isView = req.query.view;
+    const { submissionId, fileIndex } = req.params;
 
-    const filePayload = await submissionService.downloadFile({ submissionId, isView })
+    const filePayload = await submissionService.downloadFile({
+      submissionId,
+      fileIndex: fileIndex ?? 0,
+      isView: req.query.view,
+      requesterId: req.user.id,
+      requesterRoles: getRoles(req),
+    });
 
-    if (filePayload.isInline) {
-      return res.sendFile(filePayload.filePath, {
-        headers: {
-          ...(filePayload.mimeType ? { 'Content-Type': filePayload.mimeType } : {}),
-          'Content-Disposition': 'inline'
-        }
-      });
-    }
-
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
     res.setHeader('Content-Type', filePayload.mimeType);
-    res.setHeader('Content-Disposition', `attachment; filename="${filePayload.downloadFileName}"`);
+    res.setHeader(
+      'Content-Disposition',
+      buildContentDisposition(filePayload.isInline ? 'inline' : 'attachment', filePayload.downloadFileName)
+    );
     res.setHeader('Content-Length', filePayload.fileSize);
 
-    // Create Stream with error handling before headers are sent
-    filePayload.stream.on('error', (err) => {
+    const stream = fs.createReadStream(filePayload.filePath);
+    stream.on('error', (err) => {
       console.error('Stream error:', err);
-      // Only send error response if headers haven't been sent yet
       if (!res.headersSent) {
-        res.status(500).json({ message: 'Error downloading file' });
+        res.status(500).json({ success: false, message: 'Gagal mengunduh berkas.' });
       } else {
         res.destroy();
       }
     });
-    filePayload.stream.pipe(res);
-
+    return stream.pipe(res);
   } catch (error) {
-    next(error);
+    return next(error);
+  }
+};
+
+const deleteSubmissionFile = async (req, res, next) => {
+  try {
+    const { submissionId, fileIndex } = req.params;
+    const result = await submissionService.deleteSubmissionFile({
+      submissionId,
+      fileIndex,
+      userId: req.user.id,
+      userRoles: getRoles(req),
+    });
+    return res.json(result);
+  } catch (error) {
+    return next(error);
   }
 };
 
 const getSubmissionsByTask = async (req, res, next) => {
   try {
-    const { taskId } = req.params;
-
-    const submissions = await submissionService.getSubmissionsByTask(taskId);
-
-    res.json(submissions);
+    const result = await submissionService.getSubmissionsByTask({
+      taskId: req.params.taskId,
+      userId: req.user.id,
+      userRoles: getRoles(req),
+    });
+    return res.json(result);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const getMySubmission = async (req, res, next) => {
   try {
-    const { taskId } = req.params;
-    const userId = req.user.id; // From authMiddleware
-
-    const submission = await submissionService.getMySubmission({ taskId, userId });
-
-    res.json(submission);
+    const submission = await submissionService.getMySubmission({
+      taskId: req.params.taskId,
+      userId: req.user.id,
+    });
+    return res.json(submission);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const getMySubmissionsForTasks = async (req, res, next) => {
   try {
-    const { taskIds } = req.body; // Expects array of IDs: ["id1", "id2"]
-    const studentId = req.user.id;
-
-    if (!taskIds || !Array.isArray(taskIds)) {
-      return res.status(400).json({ message: "Invalid taskIds" });
+    const { taskIds } = req.body || {};
+    if (!Array.isArray(taskIds)) {
+      return res.status(400).json({ success: false, message: 'Invalid taskIds' });
     }
 
-    const statusMap = await submissionService.getMySubmissionsForTasks({ taskIds, studentId });
-
-    res.json(statusMap);
+    const statusMap = await submissionService.getMySubmissionsForTasks({ taskIds, studentId: req.user.id });
+    return res.json(statusMap);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const addComment = async (req, res, next) => {
   try {
-    const { submissionId } = req.params;
-    const { text } = req.body;
-    const userId = req.user.id;
-
-    if (!text) return res.status(400).json({ message: "Comment text is required" });
-
-    const result = await submissionService.addComment({ submissionId, text, userId });
-
-    res.json(result);
+    const result = await submissionService.addComment({
+      submissionId: req.params.submissionId,
+      text: req.body?.text,
+      userId: req.user.id,
+      userRoles: getRoles(req),
+    });
+    return res.json(result);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 const deleteSubmission = async (req, res, next) => {
   try {
-    const { submissionId } = req.params;
-    const userId = req.user.id;
-    const userRole = req.user.role || (req.user.roles ? req.user.roles[0] : null);
-
-    const result = await submissionService.deleteSubmission({ submissionId, userId, userRole });
-
-    res.json(result);
+    const result = await submissionService.deleteSubmission({
+      submissionId: req.params.submissionId,
+      userId: req.user.id,
+      userRoles: getRoles(req),
+    });
+    return res.json(result);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 };
 
 export default {
+  getMyQuota,
   submitWork,
   gradeWork,
   downloadFile,
+  deleteSubmissionFile,
   getSubmissionsByTask,
   getMySubmission,
   getMySubmissionsForTasks,
   addComment,
   deleteSubmission,
-}
+};

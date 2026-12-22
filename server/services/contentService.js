@@ -1,12 +1,55 @@
 // server/services/contentService.js
 import path from 'path';
 import fs from 'fs';
+import mongoose from 'mongoose';
 import { Op } from 'sequelize';
 
 import Tugas from '../models/nosql/Tugas.js';
 import Materi from '../models/nosql/Materi.js';
 import Pengumpulan from '../models/nosql/Pengumpulan.js';
 import { Pertemuan, Praktikum, PraktikumUserRole, Role, Presensi } from '../models/sql/index.js';
+import { sanitizeTaskInstruction } from '../utils/htmlSanitizer.js';
+import { SAFE_INLINE_MIMES, cleanupUploadedFiles, safeUnlinkFile } from '../utils/uploadConfig.js';
+
+const MAX_TASK_ATTACHMENTS = 5;
+const MAX_TITLE_LENGTH = 200;
+
+const toBoolean = (value, fallback = true) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  return !(value === false || value === 'false' || value === '0' || value === 0);
+};
+
+const clampMaxFiles = (value, fallback = 5) => {
+  const parsed = parseInt(value, 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.min(Math.max(parsed, 1), 5);
+};
+
+const mapAttachments = (files = []) => files.map((f) => ({
+  filename: f.filename,
+  path: f.path.replace(/\\/g, '/'),
+  mimetype: f.mimetype,
+  size: f.size,
+}));
+
+// Helper otorisasi: hanya Asdos kelas terkait atau Admin yang boleh mengelola tugas pada sebuah pertemuan
+const verifyStaffForSession = async ({ pertemuan_id, userId, isAdmin }) => {
+  const session = await Pertemuan.findByPk(pertemuan_id);
+  if (!session) {
+    throw { statusCode: 404, message: 'Sesi pertemuan tidak ditemukan.' };
+  }
+
+  if (!isAdmin) {
+    const isAsdos = await PraktikumUserRole.findOne({
+      where: { id_praktikum: session.id_praktikum, id_user: userId },
+      include: [{ model: Role, where: { deskripsi: 'asdos' } }],
+    });
+    if (!isAsdos) {
+      throw { statusCode: 403, message: 'Forbidden: Anda bukan Asdos untuk kelas praktikum ini.' };
+    }
+  }
+  return session;
+};
 
 // 1. Create a Session (Schedule)
 const createSession = async ({ id_praktikum, sesi_ke, tanggal, waktu_mulai, waktu_selesai, ruangan, userId, isAdmin }) => {
@@ -83,24 +126,139 @@ const deleteSession = async (id_pertemuan) => {
 // B. CONTENT MANAGEMENT (NoSQL)
 // ==========================================
 
-// 4. Create Task (Tugas)
-const createTask = async ({ pertemuan_id, judul, deskripsi, tenggat_waktu, userId, files }) => {
-  // Validate
-  if (!pertemuan_id || !judul || !tenggat_waktu) throw { status: 400, message: 'Missing fields' };
+// 4. Create Task (Tugas) — dengan sanitasi HTML XSS
+const createTask = async ({
+  pertemuan_id,
+  judul,
+  deskripsi,
+  deskripsi_format,
+  tenggat_waktu,
+  allow_external_links,
+  max_files,
+  userId,
+  isAdmin = false,
+  files = [],
+}) => {
+  try {
+    const cleanTitle = String(judul ?? '').trim();
+    if (!pertemuan_id || !cleanTitle || !tenggat_waktu) {
+      throw { statusCode: 400, message: 'Judul, pertemuan, dan tenggat waktu wajib diisi.' };
+    }
+    if (cleanTitle.length > MAX_TITLE_LENGTH) {
+      throw { statusCode: 400, message: `Judul tugas maksimal ${MAX_TITLE_LENGTH} karakter.` };
+    }
 
-  const deadline = new Date(tenggat_waktu);
-  if (isNaN(deadline.getTime())) throw { status: 400, message: 'Invalid deadline' };
+    const deadline = new Date(tenggat_waktu);
+    if (Number.isNaN(deadline.getTime())) {
+      throw { statusCode: 400, message: 'Format tenggat waktu tidak valid.' };
+    }
 
-  const attachments = files.map(f => ({
-    filename: f.filename, path: f.path, mimetype: f.mimetype, size: f.size
-  }));
+    await verifyStaffForSession({ pertemuan_id, userId, isAdmin });
 
-  const newTask = await Tugas.create({
-    pertemuan_id, judul, deskripsi, tenggat_waktu: deadline,
-    created_by: userId, attachments
-  });
+    // Klien lama yang tidak mengirim deskripsi_format diperlakukan sebagai teks polos
+    const { sanitized, format } = sanitizeTaskInstruction(deskripsi, {
+      required: true,
+      format: deskripsi_format === 'html' ? 'html' : 'plain',
+    });
 
-  return { status: 201, message: 'Task created', data: newTask };
+    const newTask = await Tugas.create({
+      pertemuan_id: Number(pertemuan_id),
+      judul: cleanTitle,
+      deskripsi: sanitized,
+      deskripsi_format: format,
+      tenggat_waktu: deadline,
+      allow_external_links: toBoolean(allow_external_links, true),
+      max_files: clampMaxFiles(max_files, 5),
+      created_by: userId,
+      attachments: mapAttachments(files),
+    });
+
+    return { status: 201, message: 'Tugas berhasil dibuat.', data: newTask };
+  } catch (error) {
+    await cleanupUploadedFiles(files);
+    throw error;
+  }
+};
+
+// 4b. Update Task (Tugas) — judul, instruksi rich text, deadline, opsi pengumpulan, dan lampiran soal.
+// Lampiran baru MENGGANTIKAN lampiran lama (sesuai form "Lampiran Soal" di halaman asdos).
+const updateTask = async ({
+  tugas_id,
+  judul,
+  deskripsi,
+  deskripsi_format,
+  tenggat_waktu,
+  allow_external_links,
+  max_files,
+  userId,
+  isAdmin = false,
+  files = [],
+}) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(tugas_id)) {
+      throw { statusCode: 400, message: 'ID tugas tidak valid.' };
+    }
+
+    const task = await Tugas.findById(tugas_id);
+    if (!task) {
+      throw { statusCode: 404, message: 'Tugas tidak ditemukan.' };
+    }
+
+    await verifyStaffForSession({ pertemuan_id: task.pertemuan_id, userId, isAdmin });
+
+    if (judul !== undefined) {
+      const cleanTitle = String(judul).trim();
+      if (!cleanTitle) throw { statusCode: 400, message: 'Judul tugas tidak boleh kosong.' };
+      if (cleanTitle.length > MAX_TITLE_LENGTH) {
+        throw { statusCode: 400, message: `Judul tugas maksimal ${MAX_TITLE_LENGTH} karakter.` };
+      }
+      task.judul = cleanTitle;
+    }
+
+    if (deskripsi !== undefined) {
+      const { sanitized, format } = sanitizeTaskInstruction(deskripsi, {
+        required: true,
+        format: deskripsi_format === 'plain' ? 'plain' : 'html',
+      });
+      task.deskripsi = sanitized;
+      task.deskripsi_format = format;
+    }
+
+    if (tenggat_waktu !== undefined) {
+      const deadline = new Date(tenggat_waktu);
+      if (Number.isNaN(deadline.getTime())) {
+        throw { statusCode: 400, message: 'Format tenggat waktu tidak valid.' };
+      }
+      task.tenggat_waktu = deadline;
+    }
+
+    if (allow_external_links !== undefined) {
+      task.allow_external_links = toBoolean(allow_external_links, task.allow_external_links);
+    }
+
+    if (max_files !== undefined) {
+      task.max_files = clampMaxFiles(max_files, task.max_files);
+    }
+
+    let replacedAttachments = [];
+    if (files.length > 0) {
+      if (files.length > MAX_TASK_ATTACHMENTS) {
+        throw { statusCode: 400, message: `Lampiran soal tugas maksimal ${MAX_TASK_ATTACHMENTS} berkas.` };
+      }
+      replacedAttachments = [...(task.attachments || [])].map((a) => a.path);
+      task.attachments = mapAttachments(files);
+    }
+
+    await task.save();
+
+    // Hapus berkas lampiran lama SETELAH perubahan tersimpan (anti-orphan & anti data hilang)
+    await Promise.all(replacedAttachments.map((p) => safeUnlinkFile(p)));
+
+    return { success: true, message: 'Tugas berhasil diperbarui.', data: task };
+  } catch (error) {
+    await cleanupUploadedFiles(files);
+    throw error;
+  }
 };
 
 // 5. Create Material (Materi)
@@ -146,7 +304,8 @@ const downloadMaterialFile = async ({ materiId, fileIndex, isView }) => {
 
   if (!fs.existsSync(filePath)) throw { status: 404, message: 'File not found on server' };
 
-  const isInline = isView === 'true' || isView === true;
+  // Pratinjau inline hanya untuk tipe aman (PDF/gambar); selain itu dipaksa unduh (anti XSS)
+  const isInline = (isView === 'true' || isView === true) && SAFE_INLINE_MIMES.has(file.mimetype);
   const mimeType = (file.mimetype && file.mimetype !== 'application/octet-stream')
     ? file.mimetype
     : undefined;
@@ -189,8 +348,11 @@ const updateSession = async ({ pertemuan_id, tanggal, waktu_mulai, waktu_selesai
 
 // NEW: Get Single Task by ID
 const getTaskById = async (tugas_id) => {
+  if (!mongoose.Types.ObjectId.isValid(tugas_id)) {
+    throw { statusCode: 400, message: 'ID tugas tidak valid.' };
+  }
   const task = await Tugas.findById(tugas_id);
-  if (!task) throw { status: 404, message: 'Task not found' };
+  if (!task) throw { statusCode: 404, message: 'Tugas tidak ditemukan.' };
   return task;
 };
 
@@ -219,7 +381,8 @@ const downloadTaskAttachment = async ({ tugas_id, index, isView }) => {
     throw { status: 404, message: 'File not found on server' };
   }
 
-  const isInline = isView === 'true' || isView === true;
+  // Pratinjau inline hanya untuk tipe aman (PDF/gambar); selain itu dipaksa unduh (anti XSS)
+  const isInline = (isView === 'true' || isView === true) && SAFE_INLINE_MIMES.has(file.mimetype);
   const mimeType = (file.mimetype && file.mimetype !== 'application/octet-stream')
     ? file.mimetype
     : undefined;
@@ -334,6 +497,7 @@ export default {
   getClassInfo,
   deleteSession,
   createTask,
+  updateTask,
   createMaterial,
   getTasksBySession,
   getMaterialsBySession,

@@ -9,6 +9,7 @@ import logger from "./utils/logger.js";
 import { sequelize, connectSQLWithRetry } from "./config/db.sql.js";
 import connectMongo from "./config/db.mongo.js";
 import corsMiddleware from "./config/cors.js";
+import swaggerUi, { openApiSpec, swaggerUiOptions, isApiDocsEnabled } from "./config/swagger.js";
 
 // Middleware
 import { globalLimiter } from "./middleware/rateLimiter.js";
@@ -25,10 +26,17 @@ const app = express();
 // Trust reverse proxy (Docker, Nginx, Cloudflare) for accurate client IPs and rate limiting
 app.set("trust proxy", 1);
 
+// OpenAPI & Swagger UI (http://localhost:<PORT>/api-docs)
+// Dipasang sebelum helmet agar CSP ketat API tidak memblokir aset Swagger UI.
+if (isApiDocsEnabled()) {
+  app.get("/openapi.json", (req, res) => res.json(openApiSpec));
+  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(openApiSpec, swaggerUiOptions));
+}
+
 // Global Middleware
 app.use(helmet({ crossOriginResourcePolicy: false }));
 app.use(corsMiddleware);
-app.use(json());
+app.use(json({ limit: "1mb" }));
 app.use(cookieParser()); // Parse cookies for HttpOnly JWT (2.1)
 
 // API Middleware

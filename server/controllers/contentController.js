@@ -54,15 +54,37 @@ const deleteSession = async (req, res, next) => {
 // ==========================================
 
 // 4. Create Task (Tugas)
+const pickTaskBody = (body = {}) => {
+  const { judul, deskripsi, deskripsi_format, tenggat_waktu, allow_external_links, max_files } = body;
+  return { judul, deskripsi, deskripsi_format, tenggat_waktu, allow_external_links, max_files };
+};
+
 const createTask = async (req, res, next) => {
   try {
-    const { pertemuan_id, judul, deskripsi, tenggat_waktu } = req.body;
-    const userId = req.user.id;
-    const files = req.files || [];
-
-    const result = await contentService.createTask({ pertemuan_id, judul, deskripsi, tenggat_waktu, userId, files });
+    const result = await contentService.createTask({
+      pertemuan_id: req.body?.pertemuan_id,
+      ...pickTaskBody(req.body),
+      userId: req.user.id,
+      isAdmin: req.user.roles?.includes('admin') || false,
+      files: req.files || [],
+    });
 
     res.status(201).json(result);
+  } catch (error) { next(error); }
+};
+
+// 4b. Update Task (Tugas)
+const updateTask = async (req, res, next) => {
+  try {
+    const result = await contentService.updateTask({
+      tugas_id: req.params.id,
+      ...pickTaskBody(req.body),
+      userId: req.user.id,
+      isAdmin: req.user.roles?.includes('admin') || false,
+      files: req.files || [],
+    });
+
+    res.status(200).json(result);
   } catch (error) { next(error); }
 };
 
@@ -104,6 +126,8 @@ const downloadMaterialFile = async (req, res, next) => {
 
     const filePayload = await contentService.downloadMaterialFile({ materiId, fileIndex, isView });
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
     if (filePayload.isInline) {
       return res.sendFile(filePayload.filePath, {
         headers: {
@@ -113,7 +137,7 @@ const downloadMaterialFile = async (req, res, next) => {
       });
     }
 
-    res.setHeader('Content-Type', filePayload.mimeType);
+    res.setHeader('Content-Type', filePayload.mimeType || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${filePayload.downloadFileName}"`);
     res.setHeader('Content-Length', filePayload.fileSize);
 
@@ -173,26 +197,28 @@ const getSessionById = async (req, res, next) => {
   }
 };
 
-const downloadTaskAttachment = async (req, res) => {
+const downloadTaskAttachment = async (req, res, next) => {
   try {
     const { id, index } = req.params;
     const isView = req.query.view;
 
     const filePayload = await contentService.downloadTaskAttachment({ tugas_id: id, index, isView });
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+
     if (filePayload.isInline) {
       return res.sendFile(filePayload.filePath, {
         headers: {
           ...(filePayload.mimeType ? { 'Content-Type': filePayload.mimeType } : {}),
-          'Content-Disposition': 'inline'
-        }
+          'Content-Disposition': 'inline',
+        },
       });
     }
 
-    res.download(filePayload.filePath, filePayload.downloadFileName);
+    return res.download(filePayload.filePath, filePayload.downloadFileName);
   } catch (error) {
-    console.error("Download Error:", error);
-    res.status(500).json({ message: 'Error downloading file' });
+    return next(error);
   }
 };
 
@@ -217,6 +243,7 @@ export default {
   getClassInfo,
   deleteSession,
   createTask,
+  updateTask,
   createMaterial,
   getTasksBySession,
   getMaterialsBySession,

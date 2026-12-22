@@ -1,13 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import api from '../../utils/api';
 import { getCleanFilename } from '../../utils/fileHelpers';
 import { motion } from 'framer-motion';
 import ClassHeaderBanner from '../../components/ClassHeaderBanner';
+import RichTextRenderer from '../../components/RichTextRenderer';
+import '../../assets/css/rich-text.css';
 
 const Tugas = () => {
   const { id_praktikum } = useParams();
-  const navigate = useNavigate();
   
   const [taskList, setTaskList] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -66,7 +67,7 @@ const Tugas = () => {
                 const subs = subRes.data?.submissions || [];
                 totalSubmissions = subs.length;
                 pendingCount = subs.filter(s => s.nilai === null || s.nilai === undefined).length;
-              } catch (e) {
+              } catch {
                 // Ignore if no submissions
               }
 
@@ -80,7 +81,7 @@ const Tugas = () => {
             }));
 
             allTasks.push(...enrichedTasks);
-          } catch (err) {
+          } catch {
             console.error(`No tasks for session ${session.id_pertemuan}`);
           }
         }));
@@ -316,8 +317,12 @@ const Tugas = () => {
 
                 <div className="mb-4">
                   <h6 className="fw-bold text-info mb-3 text-uppercase tracking-wider small">Instruksi Tugas</h6>
-                  <div className="fs-5 opacity-75" style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6' }}>
-                    {selectedItem.deskripsi || "Tidak ada deskripsi."}
+                  <div className="rich-text-surface">
+                    <RichTextRenderer
+                      content={selectedItem.deskripsi}
+                      format={selectedItem.deskripsi_format}
+                      emptyText="Tidak ada deskripsi."
+                    />
                   </div>
                 </div>
 
