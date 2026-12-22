@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 
 import { Pertemuan, Praktikum, User, PraktikumUserRole, Role } from '../../models/sql/index.js';
@@ -7,16 +6,18 @@ import Tugas from '../../models/nosql/Tugas.js';
 import Pengumpulan from '../../models/nosql/Pengumpulan.js';
 
 import { getFolderSize } from '../../utils/fileHelper.js';
+import { safeUnlinkFile as safeUnlink } from '../../utils/uploadConfig.js';
 
-const safeUnlink = async (relativeFilePath) => {
-  if (!relativeFilePath) return;
-  const absolutePath = path.join(import.meta.dirname, '../..', relativeFilePath);
-  try {
-    await fs.unlink(absolutePath);
-  } catch (err) {
-    if (err.code !== 'ENOENT') console.error(`Failed to delete: ${absolutePath}`, err);
-  }
+// Berkas pengumpulan: multi-file `files[]` dengan fallback field lama `file`
+const extractSubmissionFiles = (p) => {
+  if (Array.isArray(p.files) && p.files.length > 0) return p.files;
+  if (p.file && p.file.filename) return [p.file];
+  return [];
 };
+
+const toLegacyFile = (f) => (f
+  ? { filename: f.filename, path: f.path, mimetype: f.mimetype, size: f.size }
+  : undefined);
 
 const isStaffUser = async (user) => {
   const rawRoles = user.roles || (user.role ? [user.role] : []);
@@ -46,7 +47,7 @@ const getStorageStats = async () => {
   const [materis, tugass, pengumpulans] = await Promise.all([
     Materi.find({}, { attachments: 1 }).lean(),
     Tugas.find({}, { attachments: 1 }).lean(),
-    Pengumpulan.find({}, { file: 1 }).lean(),
+    Pengumpulan.find({}, { file: 1, files: 1 }).lean(),
   ]);
 
   let materiBytes = 0;
@@ -74,10 +75,10 @@ const getStorageStats = async () => {
   let pengumpulanBytes = 0;
   let pengumpulanCount = 0;
   pengumpulans.forEach(p => {
-    if (p.file) {
-      pengumpulanBytes += (p.file.size || 0);
+    extractSubmissionFiles(p).forEach(f => {
+      pengumpulanBytes += (f.size || 0);
       pengumpulanCount++;
-    }
+    });
   });
 
   // Also verify disk folder usage
@@ -221,21 +222,21 @@ const getAllFiles = async () => {
     }
   });
 
-  // Map Student Submissions
+  // Map Student Submissions (multi-file & legacy single-file)
   pengumpulans.forEach(p => {
     const parentTask = tugasMap[p.tugas_id?.toString()];
     const session = parentTask ? sessionMap[parentTask.pertemuan_id] : null;
     const student = userMap[p.student_id];
 
-    if (p.file && p.file.filename) {
+    extractSubmissionFiles(p).forEach((f, idx) => {
       fileList.push({
         id: p._id,
-        fileIndex: 0,
+        fileIndex: idx,
         category: 'pengumpulan',
-        filename: p.file.filename,
-        path: p.file.path,
-        mimetype: p.file.mimetype,
-        size: p.file.size || 0,
+        filename: f.filename,
+        path: f.path,
+        mimetype: f.mimetype,
+        size: f.size || 0,
         title: parentTask ? `Tugas: ${parentTask.judul}` : 'Submission',
         pertemuan_id: parentTask?.pertemuan_id,
         sesi_ke: session?.sesi_ke,
@@ -245,7 +246,7 @@ const getAllFiles = async () => {
         uploaderNim: student?.nim || '-',
         createdAt: p.submitted_at || p.created_at
       });
-    }
+    });
   });
 
   // Sort by Date Descending
@@ -290,8 +291,20 @@ const deleteFile = async ({ category, id, fileIndex = 0, user }) => {
 
     if (!isOwner && !isStaff) throw { status: 403, message: 'Anda tidak memiliki hak akses untuk menghapus pengumpulan ini.' };
 
-    if (submission.file?.path) await safeUnlink(submission.file.path);
-    await Pengumpulan.findByIdAndDelete(id);
+    // Hapus hanya berkas pada index terkait; dokumen ikut dihapus bila tidak ada berkas/tautan tersisa
+    const currentFiles = extractSubmissionFiles(submission).map(f => (typeof f.toObject === 'function' ? f.toObject() : f));
+    const [targetFile] = Number.isInteger(idx) && idx >= 0 ? currentFiles.splice(idx, 1) : [];
+    if (!targetFile) throw { status: 404, message: 'Berkas pengumpulan tidak ditemukan' };
+
+    const hasLinks = Array.isArray(submission.external_links) && submission.external_links.length > 0;
+    if (currentFiles.length === 0 && !hasLinks) {
+      await Pengumpulan.findByIdAndDelete(id);
+    } else {
+      submission.files = currentFiles;
+      submission.file = toLegacyFile(currentFiles[0]);
+      await submission.save();
+    }
+    await safeUnlink(targetFile.path);
   } else {
     throw { status: 400, message: 'Invalid category' };
   }

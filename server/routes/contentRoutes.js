@@ -54,13 +54,87 @@ router.post('/materi',
   contentController.createMaterial
 );
 
-// Create Task
+/**
+ * @openapi
+ * /api/content/tugas:
+ *   post:
+ *     tags: [Content - Tugas]
+ *     summary: Buat Tugas Baru dengan Instruksi Rich Text (Asdos/Admin)
+ *     description: Menyimpan tugas baru dengan sanitasi HTML XSS pada field deskripsi serta lampiran soal opsional (maks 5 file).
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         multipart/form-data:
+ *           schema:
+ *             type: object
+ *             required: [pertemuan_id, judul, deskripsi, tenggat_waktu]
+ *             properties:
+ *               pertemuan_id: { type: integer, example: 1 }
+ *               judul: { type: string, example: Tugas 1 - Implementasi REST API }
+ *               deskripsi: { type: string, example: "<h2>Petunjuk</h2><p>Kerjakan dengan <strong>Express 5</strong>.</p>" }
+ *               deskripsi_format: { type: string, enum: [html, plain], default: plain, description: "Kirim html untuk instruksi dari rich text editor" }
+ *               tenggat_waktu: { type: string, format: date-time, example: "2026-12-30T23:59:00.000Z" }
+ *               allow_external_links: { type: boolean, default: true }
+ *               max_files: { type: integer, minimum: 1, maximum: 5, default: 5 }
+ *               files:
+ *                 type: array
+ *                 items: { type: string, format: binary }
+ *     responses:
+ *       201: { description: Tugas berhasil dibuat }
+ *       400: { description: Input tidak valid atau instruksi kosong }
+ *       403: { description: Bukan Asdos pada kelas praktikum terkait }
+ *       404: { description: Sesi pertemuan tidak ditemukan }
+ *       413: { description: Ukuran berkas atau kuota terlampaui }
+ *       415: { description: Format berkas tidak didukung atau gagal validasi magic bytes }
+ */
 router.post('/tugas',
   checkRole(['asdos', 'admin']),
   uploadLimiter,             // Anti-Abuse: Max 10 uploads / 15 mins
   uploadTask.array('files', 5),
-  validateMimeType,              // 2.7: Validate real MIME via magic bytes
+  validateMimeType,          // Validasi magic bytes
   contentController.createTask
+);
+
+/**
+ * @openapi
+ * /api/content/tugas/{id}:
+ *   put:
+ *     tags: [Content - Tugas]
+ *     summary: Perbarui Instruksi Rich Text & Detail Tugas (Asdos/Admin)
+ *     description: Semua field opsional. Jika `files` dikirim, lampiran soal lama diganti dengan yang baru.
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *         description: MongoDB ObjectId tugas
+ *     requestBody:
+ *       content:
+ *         multipart/form-data:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               judul: { type: string }
+ *               deskripsi: { type: string }
+ *               deskripsi_format: { type: string, enum: [html, plain], default: html }
+ *               tenggat_waktu: { type: string, format: date-time }
+ *               allow_external_links: { type: boolean }
+ *               max_files: { type: integer, minimum: 1, maximum: 5 }
+ *               files:
+ *                 type: array
+ *                 items: { type: string, format: binary }
+ *     responses:
+ *       200: { description: Tugas berhasil diperbarui }
+ *       400: { description: ID tugas atau input tidak valid }
+ *       403: { description: Tidak memiliki izin mengubah tugas kelas ini }
+ *       404: { description: Tugas tidak ditemukan }
+ */
+router.put('/tugas/:id',
+  checkRole(['asdos', 'admin']),
+  uploadLimiter,
+  uploadTask.array('files', 5),
+  validateMimeType,
+  contentController.updateTask
 );
 
 // Get Content (Used by Session Detail page later)
